@@ -56,10 +56,10 @@ window.Store = (() => {
       sc('Kèm Khoa', '1-1', 2, ids(5), '17:00', 60, 'weekly', [1]),
       sc('Lớp nâng cao', 'group', 1, ids(3, 7, 6), '19:00', 120, 'weekly', [1, 5]),
       sc('Kèm Lan Anh', '1-1', 2, ids(6), '18:00', 60, 'ndays', [], { interval_n: 7, start_date: day(-19) }),
-      sc('Học bù: Hà', 'makeup', 0, ids(4), '17:30', 60, 'none', [], { start_date: day(4) }),
+      sc('', '1-1', 0, ids(4), '17:30', 60, 'none', [], { start_date: day(4) }),
       sc('Giao lưu cuối tuần', 'group', 0, ids(0, 2, 1, 5), '07:00', 120, 'weekly', [6], { interval_n: 2, fee_mode: 'custom', fee_amount: 50000, fee_unit: 'session' })];
     const O = [{ id: uid(), schedule_id: SC[0].id, date: day(2), status: 'cancelled', time: null, court_id: null, attendance: {}, note: 'Sân bảo trì' },
-      { id: uid(), schedule_id: SC[0].id, date: day(-3), status: 'scheduled', time: null, court_id: null, attendance: { [S[4].id]: 'excused', [S[2].id]: 'absent' }, note: '' }];
+      { id: uid(), schedule_id: SC[0].id, date: day(-3), status: 'scheduled', time: null, court_id: null, attendance: { [S[4].id]: 'absent', [S[2].id]: 'absent' }, note: '' }];
     const due = n => { const d = new Date(now); d.setDate(now.getDate() + n); return iso(d); };
     const CH = [
       { id: uid(), student_id: S[0].id, title: 'Học phí tháng ' + ym.slice(5) + ' (nhóm)', amount: 800000, due_date: due(-10), kind: 'normal', sessions: null, period: ym },
