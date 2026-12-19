@@ -91,13 +91,17 @@
   /* An attendance entry is 'present' / 'absent', or { a, paid: date, amt, m } once the session is paid. */
   const attRaw = (o, sid) => { const v = o && o.attendance && o.attendance[sid]; return !v ? {} : typeof v === 'string' ? { a: v } : v; };
   const attOf = (i, sid) => { const a = attRaw(i.o, sid).a; if (a) return a === 'present' ? 'present' : 'absent'; return isPast(i) ? 'present' : null; };
+  /* What the teacher actually ticked: 'present', 'absent' or null (not marked yet). */
+  const markOf = (i, sid) => { const a = attRaw(i.o, sid).a; return a ? (a === 'present' ? 'present' : 'absent') : null; };
   const paidOf = (i, sid) => { const r = attRaw(i.o, sid); return r.paid ? r : null; };
   /* Calendar colour: up (not yet), pres (attended), abs (everyone absent), off (cancelled). */
   function stateOf(i) {
     if (i.off) return 'off';
     if (!isPast(i)) return 'up';
     if (!i.s.student_ids.length) return 'pres';
-    return i.s.student_ids.some(id => attOf(i, id) === 'present') ? 'pres' : 'abs';
+    const m = i.s.student_ids.map(id => markOf(i, id));
+    if (m.includes('present')) return 'pres';
+    return m.includes(null) ? 'wait' : 'abs';
   }
 
   /* ---------- tuition: attended sessions are charged, absences are not ---------- */
@@ -234,7 +238,7 @@
       finally { if (btn) btn.disabled = false; }
     });
   }
-  function close() { $('#dr').classList.remove('on'); $('#ov').classList.remove('on'); }
+  function close() { $('#dr').classList.remove('on'); $('#ov').classList.remove('on'); if (S.dirty) { S.dirty = false; reload().then(render); } }
   function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), 2600); }
   function ask(title, text, choices) {
     open(`<h3>${esc(title)}</h3>${text ? `<p class="hint">${esc(text)}</p>` : ''}<div class="sv" style="flex-direction:column;margin-top:12px">${choices.map((c, i) => `<button class="btn w ${c.cls || ''}" data-choice="${i}">${esc(c.label)}</button>`).join('')}<button class="btn w" data-act="close">Thôi</button></div>`);
@@ -386,7 +390,7 @@
     return `${empty}<div class="seg segw" style="margin-bottom:10px">${views.map(([k, l]) => `<button class="${k === S.cv ? 'on' : ''}" data-act="cv" data-v="${k}">${l}</button>`).join('')}</div>
       <div class="cnav"><button class="ib2" data-act="nav" data-n="-1" aria-label="Trước">‹</button><b>${title}</b><button class="ib2" data-act="nav" data-n="1" aria-label="Sau">›</button><button class="btn sm" data-act="today">Hôm nay</button></div>
       ${body}
-      ${stu ? '' : `<div class="legend"><span><i style="background:var(--e1)"></i>Chưa tới</span><span><i style="background:var(--e2)"></i>Có mặt</span><span><i style="background:var(--eabs)"></i>Vắng</span><span><i style="background:var(--mute)"></i>Đã huỷ</span>${S.cv === 'tuan' ? '<span><b class="pb ok" style="position:static">✓</b> Đã đóng</span><span><b class="pb no" style="position:static">₫</b> Chưa đóng</span>' : ''}<span>${S.cv === 'tuan' || S.cv === 'ngay' ? 'Giữ và kéo buổi tập để đổi giờ. ' : ''}Bấm vào ô trống để thêm buổi</span></div>`}`;
+      ${stu ? '' : `<div class="legend"><span><i style="background:var(--e1)"></i>Chưa tới</span><span><i style="background:var(--ewait)"></i>Chưa điểm danh</span><span><i style="background:var(--e2)"></i>Có mặt</span><span><i style="background:var(--eabs)"></i>Vắng</span><span><i style="background:var(--mute)"></i>Đã huỷ</span>${S.cv === 'tuan' ? '<span><b class="pb ok" style="position:static">✓</b> Đã đóng</span><span><b class="pb no" style="position:static">₫</b> Chưa đóng</span>' : ''}<span>${S.cv === 'tuan' || S.cv === 'ngay' ? 'Giữ và kéo buổi tập để đổi giờ. ' : ''}Bấm vào ô trống để thêm buổi</span></div>`}`;
   };
 
   /* session detail: attendance, cancel, edit, delete */
@@ -403,8 +407,8 @@
       ${i.off ? `<p><span class="chip g">Buổi này đã huỷ</span> ${esc(o.note || '')}</p>` : ''}
       <form>
       <div class="sec">Điểm danh (${studs.length} học viên)</div>
-      ${studs.length ? studs.map(st => `<div class="att"><span>${esc(st.name)}${payBtn(i, st.id, 'occ')}</span><span class="seg" data-att="${st.id}">${Object.entries(ATT).map(([k, l]) => `<button type="button" class="${(attOf(i, st.id) || '') === k ? 'on' : ''}" data-v="${k}">${l}</button>`).join('')}</span></div>`).join('') : '<p class="hint">Buổi này chưa có học viên.</p>'}
-      <p class="hint">${past ? 'Có mặt thì tính học phí, vắng thì không tính. Buổi đã qua mà chưa điểm danh được tính là có mặt.' : 'Buổi này chưa diễn ra. Có mặt thì tính học phí, vắng thì không tính.'} Bấm <b>Chưa đóng</b> dưới tên để đánh dấu đã đóng tiền. Muốn học bù thì tạo một buổi mới.</p>
+      ${studs.length ? studs.map(st => `<div class="att"><span>${esc(st.name)}${payBtn(i, st.id, 'occ')}</span><span class="seg" data-att="${st.id}">${Object.entries(ATT).map(([k, l]) => `<button type="button" class="${(markOf(i, st.id) || '') === k ? 'on' : ''}" data-v="${k}">${l}</button>`).join('')}</span></div>`).join('') : '<p class="hint">Buổi này chưa có học viên.</p>'}
+      <p class="hint">${past ? 'Có mặt thì tính học phí, vắng thì không tính. Buổi đã qua mà chưa điểm danh thì tạm tính tiền như có mặt.' : 'Buổi này chưa diễn ra, điểm danh khi học viên tới. Có mặt thì tính học phí, vắng thì không tính.'} Bấm <b>Chưa đóng</b> dưới tên để đánh dấu đã đóng tiền. Muốn học bù thì tạo một buổi mới.</p>
       <div class="f"><label for="o-n">Ghi chú buổi</label><input id="o-n" name="note" value="${esc(o.note || '')}"></div>
       ${price ? `<label class="chk"><input type="checkbox" name="rent"> Ghi khoản chi thuê sân ${money(price)}</label>` : ''}
       <p class="err"></p>
@@ -434,7 +438,11 @@
       <form autocomplete="off">
       <div class="f"><label for="s-t">Tên buổi / lớp (không bắt buộc)</label><input id="s-t" name="title" value="${esc(v.title)}" placeholder="Để trống sẽ lấy tên học viên"></div>
       <div class="f"><span class="lab">Học viên (${D.students.filter(x => x.active).length ? 'bấm để chọn' : 'chưa có, thêm ở tab Học viên'})</span><div class="picks" data-multi="students">${D.students.filter(x => x.active || v.student_ids.includes(x.id)).map(x => `<button type="button" class="${v.student_ids.includes(x.id) ? 'on' : ''}" data-v="${x.id}">${esc(x.name)}</button>`).join('')}</div></div>
-      <div class="f"><label for="s-c">Sân</label><select id="s-c" name="court_id"><option value="">Chưa chọn</option>${D.courts.map(c => `<option value="${c.id}" ${c.id === v.court_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="f"><label for="s-c">Sân</label><div class="sv cr"><select id="s-c" name="court_id" style="flex:1"><option value="">Chưa chọn</option>${D.courts.map(c => `<option value="${c.id}" ${c.id === v.court_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select><button type="button" class="btn sm" id="c-add" aria-label="Thêm sân">＋ Sân</button><button type="button" class="btn sm dangr" id="c-del" aria-label="Xoá sân đang chọn">Xoá</button></div>
+        <div class="cnew" id="c-new" hidden><div class="row"><div class="f"><label for="cn-n">Tên sân mới</label><input id="cn-n" placeholder="VD: Sân Kỳ Hoà"></div><div class="f"><label for="cn-p">Giá thuê / giờ (đ)</label><input id="cn-p" class="money" inputmode="numeric" placeholder="120 000"></div></div>
+          <div class="f"><label for="cn-a">Địa chỉ (không bắt buộc)</label><input id="cn-a"></div>
+          <div class="sv"><button type="button" class="btn sm pri" id="cn-ok">Thêm sân</button><button type="button" class="btn sm" id="cn-x">Huỷ</button></div></div>
+        <span class="hint" id="c-msg"></span></div>
       <div class="row"><div class="f"><label for="s-d">${isNew ? 'Ngày bắt đầu' : 'Ngày'}</label><input id="s-d" type="date" name="start_date" required value="${v.start_date}"></div>
         <div class="f"><label for="s-h">Giờ bắt đầu</label><input id="s-h" type="time" name="start_time" required value="${v.start_time}"></div></div>
       <div class="row"><div class="f"><label for="s-l">Thời lượng (phút)</label><input id="s-l" name="duration_min" type="number" min="15" max="600" step="5" list="durs" required value="${v.duration_min}"><datalist id="durs">${durs.map(d => `<option value="${d}">`).join('')}</datalist></div>
@@ -444,7 +452,7 @@
       <div class="row" data-show="weekly ndays monthly_date monthly_week"><div class="f"><label for="s-e">Kết thúc</label><select id="s-e" name="end_type">${[['never', 'Không kết thúc'], ['date', 'Đến ngày'], ['count', 'Sau số buổi']].map(([k, l]) => `<option value="${k}" ${v.end_type === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div class="f" data-end="date"><label for="s-ed">Đến ngày</label><input id="s-ed" type="date" name="end_date" value="${v.end_date || ''}"></div>
         <div class="f" data-end="count"><label for="s-ec">Số buổi</label><input id="s-ec" type="number" min="1" name="end_count" value="${v.end_count || ''}"></div></div>
-      <div class="f"><label for="s-p">Học phí áp dụng</label><select id="s-p" name="fee_mode"><option value="plan" ${v.fee_mode !== 'custom' ? 'selected' : ''}>Theo gói của từng học viên</option><option value="custom" ${v.fee_mode === 'custom' ? 'selected' : ''}>✎ Tự điền số tiền…</option></select></div>
+      <div class="f"><label for="s-p">Học phí áp dụng</label><select id="s-p" name="fee_mode"><option value="plan" ${v.fee_mode !== 'custom' ? 'selected' : ''}>Theo gói của từng học viên</option><option value="custom" ${v.fee_mode === 'custom' ? 'selected' : ''}>✎ Tự điền số tiền…</option></select><div class="fees" id="s-fl"></div></div>
       <div class="row" data-fee><div class="f"><label for="s-fa">Số tiền (đ)</label><input id="s-fa" name="fee_amount" class="money" inputmode="numeric" placeholder="500 000" value="${v.fee_amount ? grp(v.fee_amount) : ''}"></div>
         <div class="f"><label for="s-fu">Tính theo</label><select id="s-fu" name="fee_unit">${Object.entries(UNIT).map(([k, l]) => `<option value="${k}" ${v.fee_unit === k ? 'selected' : ''}>${l[0].toUpperCase() + l.slice(1)}</option>`).join('')}</select></div></div>
       <div class="f"><label for="s-n">Ghi chú</label><textarea id="s-n" name="note" rows="2">${esc(v.note || '')}</textarea></div>
@@ -494,8 +502,41 @@
       if (r === 'ndays' && +f.interval_n.value === 1 && isNew) f.interval_n.value = 7;
       $$('#dr [data-end]').forEach(el => { el.hidden = el.dataset.end !== f.end_type.value; });
       $('#dr [data-fee]').hidden = f.fee_mode.value !== 'custom';
+      feeList();
     };
+    /* show what each chosen student pays under their own plan */
+    const feeList = () => {
+      const el = $('#s-fl'); if (f.fee_mode.value === 'custom') { el.innerHTML = ''; return; }
+      const ids = $$('#dr [data-multi="students"] .on').map(b => b.dataset.v);
+      el.innerHTML = ids.length ? ids.map(id => { const st = S.ix.students.get(id) || {}, pl = S.ix.plans.get(st.plan_id); return `<div><span>${esc(st.name)}</span><b>${pl ? `${money(st.custom_fee || pl.price)} ${UNIT[pl.mode]}` : '<span class="dn">chưa có gói</span>'}</b></div>`; }).join('') : '<span class="hint">Chọn học viên để xem học phí của từng người.</span>';
+    };
+    $('#dr [data-multi="students"]').addEventListener('click', () => setTimeout(feeList));
     f.addEventListener('change', sync); sync();
+    // add / delete courts without leaving the form
+    const csel = $('#s-c'), msg = t => { $('#c-msg').textContent = t || ''; };
+    let delArm = null;
+    $('#c-add').addEventListener('click', () => { $('#c-new').hidden = false; msg(); $('#cn-n').focus(); });
+    $('#cn-x').addEventListener('click', () => { $('#c-new').hidden = true; });
+    $('#cn-ok').addEventListener('click', async () => {
+      const name = $('#cn-n').value.trim(); if (!name) { msg('Nhập tên sân.'); return; }
+      const b = $('#cn-ok'); b.disabled = true;
+      try {
+        const c = await Store.insert('courts', { name, address: $('#cn-a').value.trim() || null, price_per_hour: parseMoney($('#cn-p').value) || 0 });
+        S.data.courts.push(c); S.ix.courts.set(c.id, c);
+        csel.insertAdjacentHTML('beforeend', `<option value="${c.id}">${esc(c.name)}</option>`); csel.value = c.id;
+        $('#c-new').hidden = true; ['#cn-n', '#cn-p', '#cn-a'].forEach(k => { $(k).value = ''; }); msg('Đã thêm sân ' + name); S.dirty = true;
+      } catch (x) { msg(x.message || String(x)); } finally { b.disabled = false; }
+    });
+    $('#c-del').addEventListener('click', async () => {
+      const id = csel.value, c = S.ix.courts.get(id); if (!c) { msg('Chọn sân cần xoá trước.'); return; }
+      if (delArm !== id) { delArm = id; const n = S.data.schedules.filter(x => x.court_id === id).length; msg(`Bấm Xoá lần nữa để xoá ${c.name}.${n ? ` ${n} lịch đang dùng sân này sẽ thành "chưa chọn sân".` : ''}`); return; }
+      try {
+        await Store.remove('courts', id); delArm = null;
+        S.data.courts = S.data.courts.filter(x => x.id !== id); S.ix.courts.delete(id);
+        csel.querySelector(`option[value="${id}"]`).remove(); csel.value = ''; msg('Đã xoá sân ' + c.name); S.dirty = true;
+      } catch (x) { msg(x.message || String(x)); }
+    });
+    csel.addEventListener('change', () => { delArm = null; msg(); });
   }
 
   /* ---------------- students ---------------- */
@@ -549,9 +590,9 @@
   function payBtn(i, sid, back) {
     const j = billOf(i, sid); if (!j) return '';
     const pd = paidOf(j, sid), due = dueOf(j, sid), mo = j !== i ? `Tháng ${+i.date.slice(5, 7)} · ` : '';
-    return `<br><button type="button" class="paytg ${pd ? 'on' : ''}" data-act="paid" data-s="${j.s.id}" data-d="${j.date}" data-st="${sid}" data-back="${back}" data-rs="${i.s.id}" data-rd="${i.date}">${mo}${pd ? `✓ Đã đóng ${money(pd.amt)}` : `Chưa đóng · ${money(due)}`}</button>`;
+    return `<br><button type="button" class="paytg ${pd ? 'on' : ''}" data-act="paid" data-s="${j.s.id}" data-d="${j.date}" data-st="${sid}" data-back="${back}" data-rs="${i.s.id}" data-rd="${i.date}">${mo}${pd ? `Đã đóng ${money(pd.amt)}` : `Chưa đóng · ${money(due)}`}</button>`;
   }
-  const attChip = (i, sid) => { const a = attOf(i, sid); return a === 'present' ? '<span class="chip ok">Có mặt</span>' : a === 'absent' ? '<span class="chip debt">Vắng</span>' : '<span class="chip b">Chưa tới</span>'; };
+  const attChip = (i, sid) => { const a = markOf(i, sid); return a === 'present' ? '<span class="chip ok">Có mặt</span>' : a === 'absent' ? '<span class="chip debt">Vắng</span>' : `<span class="chip wait">${isPast(i) ? 'Chưa điểm danh' : 'Chưa tới'}</span>`; };
   function studentDetail(id) {
     const s = S.ix.students.get(id); if (!s) return;
     const plan = S.ix.plans.get(s.plan_id), debt = studentDebt(id), pk = packageInfo(s), bal = (ledger().get(id) || {}).balance || 0;
@@ -598,7 +639,7 @@
     open(`<h3>${esc(s.name)}</h3><div class="hint">Học phí ${ymLabel(ym).toLowerCase()}</div>
       <div class="kpis" style="margin-top:12px"><div class="card kpi"><div class="l">Phát sinh tháng</div><div class="v">${money(m.fee)}</div></div><div class="card kpi"><div class="l">${bal < 0 ? 'Trả trước (tổng)' : 'Còn nợ (tổng)'}</div><div class="v ${bal > 0 ? 'dn' : 'up'}">${money(Math.abs(bal))}</div></div></div>
       <div class="sec">Các buổi (${m.n} có mặt${m.abs ? `, ${m.abs} vắng` : ''})</div>
-      ${m.ses.map(x => `<div class="att"><span>${vnShort(x.i.date)} · ${esc(x.i.title)}<br>${x.a === 'present' ? '<span class="chip ok">Có mặt</span>' : '<span class="chip debt">Vắng</span>'}${x.unit === 'package' ? ' <span class="hint">trừ vào gói</span>' : x.unit === 'month' && x.a === 'present' && !x.amount ? ' <span class="hint">đã tính theo tháng</span>' : ''}${payBtn(x.i, sid, 'fee')}</span><b>${money(x.amount)}</b></div>`).join('') || '<p class="hint">Không có buổi nào đã diễn ra.</p>'}
+      ${m.ses.map(x => `<div class="att"><span>${vnShort(x.i.date)} · ${esc(x.i.title)}<br>${attChip(x.i, sid)}${x.unit === 'package' ? ' <span class="hint">trừ vào gói</span>' : x.unit === 'month' && x.a === 'present' && !x.amount ? ' <span class="hint">đã tính theo tháng</span>' : ''}${payBtn(x.i, sid, 'fee')}</span><b>${money(x.amount)}</b></div>`).join('') || '<p class="hint">Không có buổi nào đã diễn ra.</p>'}
       ${m.ch.length ? `<div class="sec">Khoản thu khác</div>${m.ch.map(c => `<button class="att" style="width:100%;border:0;border-bottom:1px solid var(--line);background:none;color:inherit;text-align:left" data-act="charge" data-id="${c.id}"><span>${esc(c.title)}</span><b>${money(c.amount)}</b></button>`).join('')}` : ''}
       ${m.pays.length ? `<div class="sec">Đã đóng trong tháng</div>${m.pays.map(t => `<div class="att"><span>${vn(t.date)}${t.virtual ? ' · ' + esc(t.note) : t.method ? ' · ' + esc(t.method) : ''}</span><b class="up">${money(t.amount)}</b></div>`).join('')}` : ''}
       <div class="sv" style="margin-top:16px"><button class="btn pri" data-act="pay" data-student="${sid}">Đóng nhiều buổi</button>${bal > 0 ? `<button class="btn" data-act="remind" data-id="${sid}">Nhắc</button>` : ''}<button class="btn" data-act="charge" data-student="${sid}">+ Khoản thu khác</button></div>`);
