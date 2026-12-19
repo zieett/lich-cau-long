@@ -41,7 +41,7 @@
       S.occ = new Map(D.occurrences.map(o => [o.schedule_id + '|' + o.date, o]));
       D.schedules.forEach(s => { s.start_time = (s.start_time || '00:00').slice(0, 5); });
       D.occurrences.forEach(o => { if (o.time) o.time = o.time.slice(0, 5); });
-      S.led = null;
+      S.led = null; S.vp = null; S.mf = new Map();
     } else {
       S.pub = await Store.publicData();
       S.pub.schedules.forEach(s => { s.start_time = (s.start_time || '00:00').slice(0, 5); });
@@ -88,7 +88,10 @@
   const cmpI = (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.start - b.start;
   const isPast = i => i.date < today() || (i.date === today() && i.start <= nowH());
   /* Attendance: marked value, otherwise a session that has started counts as present. Old "excused" counts as absent. */
-  const attOf = (i, sid) => { const v = i.o && i.o.attendance && i.o.attendance[sid]; if (v) return v === 'present' ? 'present' : 'absent'; return isPast(i) ? 'present' : null; };
+  /* An attendance entry is 'present' / 'absent', or { a, paid: date, amt, m } once the session is paid. */
+  const attRaw = (o, sid) => { const v = o && o.attendance && o.attendance[sid]; return !v ? {} : typeof v === 'string' ? { a: v } : v; };
+  const attOf = (i, sid) => { const a = attRaw(i.o, sid).a; if (a) return a === 'present' ? 'present' : 'absent'; return isPast(i) ? 'present' : null; };
+  const paidOf = (i, sid) => { const r = attRaw(i.o, sid); return r.paid ? r : null; };
   /* Calendar colour: up (not yet), pres (attended), abs (everyone absent), off (cancelled). */
   function stateOf(i) {
     if (i.off) return 'off';
@@ -109,6 +112,66 @@
     if (unit === 'month') return { unit, amount: Math.round(price), monthly: s.fee_mode === 'custom' ? s.id : 'plan' };
     return { unit, amount: 0 }; // package: prepaid, counted against the package
   }
+  /* What one session costs one student: 0 when absent, inside a package, or when the monthly fee is already counted. */
+  function dueOf(i, sid) {
+    if (i.off || attOf(i, sid) === 'absent') return 0;
+    const st = S.ix.students.get(sid); if (!st) return 0;
+    const f = feeOf(i, st); if (!f.amount) return 0;
+    if (f.monthly) {
+      const ym = ymOf(i.date), k = sid + '|' + f.monthly + '|' + ym;
+      if (!S.mf.has(k)) { const x = instances(ym + '-01', monthEnd(ym), { active: true }).find(j => j.s.student_ids.includes(sid) && attOf(j, sid) !== 'absent' && feeOf(j, st).monthly === f.monthly); S.mf.set(k, x ? x.s.id + '|' + x.date : ''); }
+      if (S.mf.get(k) !== i.s.id + '|' + i.date) return 0;
+    }
+    return f.amount;
+  }
+  /* The session that carries the fee: itself, or for a monthly fee the month's first attended session. */
+  function billOf(i, sid) {
+    if (paidOf(i, sid) || dueOf(i, sid) > 0) return i;
+    if (i.off || attOf(i, sid) === 'absent') return null;
+    const st = S.ix.students.get(sid), f = st && feeOf(i, st);
+    if (!f || !f.monthly) return null;
+    const ref = S.mf.get(sid + '|' + f.monthly + '|' + ymOf(i.date)); if (!ref) return null;
+    const [ssid, d] = ref.split('|');
+    return instances(d, d).find(x => x.s.id === ssid) || null;
+  }
+  /* Students on a session who owe something for it, and how many of them have paid. */
+  function payCount(i) {
+    let n = 0, p = 0;
+    for (const sid of i.s.student_ids) { const j = billOf(i, sid); if (j) { n++; if (paidOf(j, sid)) p++; } }
+    return { n, p };
+  }
+  const payLine = (i, short) => {
+    if (i.off) return ''; const { n, p } = payCount(i); if (!n) return '';
+    if (short) return p === n ? '<i class="pb ok" title="Đã đóng">✓</i>' : p ? `<i class="pb part" title="Đã đóng ${p}/${n}">${p}/${n}</i>` : '<i class="pb no" title="Chưa đóng">₫</i>';
+    return p === n ? '<span class="pl ok">✓ Đã đóng</span>' : p ? `<span class="pl part">Đã đóng ${p}/${n}</span>` : '<span class="pl no">Chưa đóng</span>';
+  };
+  /* Payments made by ticking "Đã đóng" on a session; they show up as income like any other. */
+  function sessPays() {
+    if (S.vp) return S.vp;
+    const out = [];
+    for (const o of S.data.occurrences) for (const [sid, v] of Object.entries(o.attendance || {})) {
+      if (!v || !v.paid) continue;
+      const s = S.ix.schedules.get(o.schedule_id);
+      out.push({ id: 'v|' + o.schedule_id + '|' + o.date + '|' + sid, virtual: true, type: 'in', category: 'Học phí', amount: +v.amt || 0, date: v.paid, student_id: sid, method: v.m || '', note: `Buổi ${vnShort(o.date)}${s ? ' · ' + titleOf(s) : ''}`, schedule_id: o.schedule_id, odate: o.date, created_at: v.paid });
+    }
+    return (S.vp = out);
+  }
+  const allTx = () => S.data.transactions.concat(sessPays());
+  async function setPaid(sid, date, stid, on, opts = {}) {
+    const i = instances(date, date).find(x => x.s.id === sid); if (!i) return;
+    const att = { ...((i.o && i.o.attendance) || {}) }, cur = attRaw(i.o, stid);
+    if (on) att[stid] = { ...cur, paid: opts.date || today(), amt: dueOf(i, stid), m: opts.method || 'Tiền mặt' };
+    else if (cur.a) att[stid] = cur.a; else delete att[stid];
+    await Store.saveOcc({ schedule_id: sid, date, attendance: att });
+  }
+  const chargeLeft = c => c.amount - sum(S.data.transactions.filter(t => t.charge_id === c.id), t => t.amount);
+  /* Everything a student has not paid yet, oldest first. */
+  function unpaidItems(sid, upTo = today()) {
+    const e = ledger().get(sid); if (!e) return [];
+    const it = e.sessions.filter(x => x.amount > 0 && !x.paid && x.i.date <= upTo).map(x => ({ kind: 's', date: x.i.date, title: x.i.title, amount: x.amount, i: x.i }));
+    e.charges.forEach(c => { const left = chargeLeft(c); if (left > 0) it.push({ kind: 'c', date: (c.due_date || c.created_at || today()).slice(0, 10), title: c.title, amount: left, c }); });
+    return it.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  }
   /* Ledger for every student since the first session, computed once per data load. */
   function ledger() {
     if (S.led) return S.led;
@@ -124,10 +187,10 @@
         f = feeOf(i, st); amount = f.amount;
         if (f.monthly) { const k = sid + '|' + f.monthly + '|' + ymOf(i.date); if (seen.has(k)) amount = 0; else seen.add(k); }
       }
-      e.sessions.push({ i, a, amount, unit: f.unit });
+      e.sessions.push({ i, a, amount, unit: f.unit, paid: paidOf(i, sid) });
     }
     D.charges.forEach(c => { const e = L.get(c.student_id); if (e) e.charges.push(c); });
-    D.transactions.filter(t => t.type === 'in' && t.student_id).forEach(t => { const e = L.get(t.student_id); if (e) e.pays.push(t); });
+    allTx().filter(t => t.type === 'in' && t.student_id).forEach(t => { const e = L.get(t.student_id); if (e) e.pays.push(t); });
     for (const e of L.values()) {
       e.accrued = sum(e.sessions, x => x.amount) + sum(e.charges, c => c.amount);
       e.paid = sum(e.pays, t => t.amount);
@@ -270,7 +333,7 @@
     const stu = S.role === 'student';
     const w = 100 / (i.lanes || 1), left = (i.lane || 0) * w;
     const sub = `${fmtH(i.start)}–${fmtH(i.end)}`;
-    const inner = `<b>${esc(i.title)}</b><span>${sub}${i.courtName ? ' · ' + esc(big ? i.courtName : i.courtName.replace(/^Sân\s+/i, '')) : ''}</span>${big && !stu ? `<span>${esc(i.s.student_ids.map(id => (S.ix.students.get(id) || {}).name).filter(Boolean).join(', '))}</span>` : ''}`;
+    const inner = `<b>${esc(i.title)}</b><span>${sub}${i.courtName ? ' · ' + esc(big ? i.courtName : i.courtName.replace(/^Sân\s+/i, '')) : ''}</span>${big && !stu ? `<span>${esc(i.s.student_ids.map(id => (S.ix.students.get(id) || {}).name).filter(Boolean).join(', '))}</span>` : ''}${stu ? '' : payLine(i, !big)}`;
     const st = `top:${top}px;height:${Math.max(h, 18)}px;left:calc(${left}% + 1px);width:calc(${w}% - 3px)`;
     return stu ? `<div class="gev k-busy${big ? ' big' : ''}" style="${st}">${inner}</div>`
       : `<button class="gev k-${i.k}${big ? ' big' : ''}" data-act="occ" data-s="${i.s.id}" data-d="${i.date}" style="${st}">${inner}</button>`;
@@ -302,7 +365,7 @@
     return `<div class="ag">${es.map(i => {
       const sub = `${fmtH(i.start)}–${fmtH(i.end)}${i.courtName ? ' · ' + esc(i.courtName) : ''}`;
       const body = stu ? `<div class="li"><b>${esc(i.title)}</b><span class="hint">${sub}</span></div>`
-        : `<button class="li c-${i.k}" data-act="occ" data-s="${i.s.id}" data-d="${i.date}"><b>${esc(i.title)}</b><span class="hint">${sub}${i.off ? ' · Đã huỷ' : ''}</span>
+        : `<button class="li c-${i.k}" data-act="occ" data-s="${i.s.id}" data-d="${i.date}"><b>${esc(i.title)}</b><span class="hint">${sub}${i.off ? ' · Đã huỷ' : ''}</span>${payLine(i)}
            <div class="av">${i.s.student_ids.slice(0, 6).map(id => `<span>${esc(ini((S.ix.students.get(id) || {}).name))}</span>`).join('')}${i.s.student_ids.length > 6 ? `<span>+${i.s.student_ids.length - 6}</span>` : ''}</div></button>`;
       return `<div class="t">${fmtH(i.start)}<small>${Math.round((i.end - i.start) * 60)}′</small></div>${body}`;
     }).join('')}</div>`;
@@ -323,7 +386,7 @@
     return `${empty}<div class="seg segw" style="margin-bottom:10px">${views.map(([k, l]) => `<button class="${k === S.cv ? 'on' : ''}" data-act="cv" data-v="${k}">${l}</button>`).join('')}</div>
       <div class="cnav"><button class="ib2" data-act="nav" data-n="-1" aria-label="Trước">‹</button><b>${title}</b><button class="ib2" data-act="nav" data-n="1" aria-label="Sau">›</button><button class="btn sm" data-act="today">Hôm nay</button></div>
       ${body}
-      ${stu ? '' : `<div class="legend"><span><i style="background:var(--e1)"></i>Chưa tới</span><span><i style="background:var(--e2)"></i>Có mặt</span><span><i style="background:var(--eabs)"></i>Vắng</span><span><i style="background:var(--mute)"></i>Đã huỷ</span><span>${S.cv === 'tuan' || S.cv === 'ngay' ? 'Giữ và kéo buổi tập để đổi giờ. ' : ''}Bấm vào ô trống để thêm buổi</span></div>`}`;
+      ${stu ? '' : `<div class="legend"><span><i style="background:var(--e1)"></i>Chưa tới</span><span><i style="background:var(--e2)"></i>Có mặt</span><span><i style="background:var(--eabs)"></i>Vắng</span><span><i style="background:var(--mute)"></i>Đã huỷ</span>${S.cv === 'tuan' ? '<span><b class="pb ok" style="position:static">✓</b> Đã đóng</span><span><b class="pb no" style="position:static">₫</b> Chưa đóng</span>' : ''}<span>${S.cv === 'tuan' || S.cv === 'ngay' ? 'Giữ và kéo buổi tập để đổi giờ. ' : ''}Bấm vào ô trống để thêm buổi</span></div>`}`;
   };
 
   /* session detail: attendance, cancel, edit, delete */
@@ -340,8 +403,8 @@
       ${i.off ? `<p><span class="chip g">Buổi này đã huỷ</span> ${esc(o.note || '')}</p>` : ''}
       <form>
       <div class="sec">Điểm danh (${studs.length} học viên)</div>
-      ${studs.length ? studs.map(st => `<div class="att"><span>${esc(st.name)}</span><span class="seg" data-att="${st.id}">${Object.entries(ATT).map(([k, l]) => `<button type="button" class="${(attOf(i, st.id) || '') === k ? 'on' : ''}" data-v="${k}">${l}</button>`).join('')}</span></div>`).join('') : '<p class="hint">Buổi này chưa có học viên.</p>'}
-      <p class="hint">${past ? 'Có mặt thì tính học phí, vắng thì không tính. Buổi đã qua mà chưa điểm danh được tính là có mặt.' : 'Buổi này chưa diễn ra. Có mặt thì tính học phí, vắng thì không tính.'} Muốn học bù thì tạo một buổi mới.</p>
+      ${studs.length ? studs.map(st => `<div class="att"><span>${esc(st.name)}${payBtn(i, st.id, 'occ')}</span><span class="seg" data-att="${st.id}">${Object.entries(ATT).map(([k, l]) => `<button type="button" class="${(attOf(i, st.id) || '') === k ? 'on' : ''}" data-v="${k}">${l}</button>`).join('')}</span></div>`).join('') : '<p class="hint">Buổi này chưa có học viên.</p>'}
+      <p class="hint">${past ? 'Có mặt thì tính học phí, vắng thì không tính. Buổi đã qua mà chưa điểm danh được tính là có mặt.' : 'Buổi này chưa diễn ra. Có mặt thì tính học phí, vắng thì không tính.'} Bấm <b>Chưa đóng</b> dưới tên để đánh dấu đã đóng tiền. Muốn học bù thì tạo một buổi mới.</p>
       <div class="f"><label for="o-n">Ghi chú buổi</label><input id="o-n" name="note" value="${esc(o.note || '')}"></div>
       ${price ? `<label class="chk"><input type="checkbox" name="rent"> Ghi khoản chi thuê sân ${money(price)}</label>` : ''}
       <p class="err"></p>
@@ -351,7 +414,10 @@
         <button class="btn" data-act="cancelocc" data-s="${sid}" data-d="${date}">${i.off ? 'Khôi phục buổi' : 'Huỷ buổi'}</button>
         <button class="btn dangr" data-act="delocc" data-s="${sid}" data-d="${date}">Xoá</button></div>`,
       async (fd) => {
-        $$('#dr [data-att]').forEach(g => { const b = g.querySelector('.on'); if (b) att[g.dataset.att] = b.dataset.v; else delete att[g.dataset.att]; });
+        $$('#dr [data-att]').forEach(g => {
+          const b = g.querySelector('.on'), id = g.dataset.att, cur = attRaw(o, id), v = b ? b.dataset.v : undefined;
+          if (cur.paid) { att[id] = { ...cur, a: v }; if (!v) delete att[id].a; } else if (v) att[id] = v; else delete att[id];
+        });
         await Store.saveOcc({ schedule_id: sid, date, attendance: att, note: fd.get('note') || '' });
         if (fd.get('rent')) await Store.insert('transactions', { type: 'out', category: 'Thuê sân', amount: Math.round(price), date, court_id: i.court.id, method: 'Tiền mặt', note: `${i.title} ${vnShort(date)}` });
         await done('Đã lưu điểm danh');
@@ -449,21 +515,41 @@
   };
   function studentForm(s) {
     const D = S.data, v = s || { name: '', phone: '', plan_id: (D.plans[0] || {}).id || '', custom_fee: null, note: '', active: true };
+    const vp = S.ix.plans.get(v.plan_id), cust = !!v.custom_fee || !D.plans.length;
+    const cMode = vp && vp.mode !== 'package' ? vp.mode : 'session';
     open(`<h3>${s ? 'Sửa học viên' : 'Thêm học viên'}</h3><form autocomplete="off">
       <div class="f"><label for="h-n">Họ tên</label><input id="h-n" name="name" required value="${esc(v.name)}"></div>
       <div class="f"><label for="h-p">Số điện thoại (Zalo)</label><input id="h-p" name="phone" inputmode="tel" value="${esc(v.phone || '')}"></div>
-      <div class="f"><label for="h-g">Gói học phí</label><select id="h-g" name="plan_id"><option value="">Chưa chọn</option>${D.plans.map(p => `<option value="${p.id}" ${p.id === v.plan_id ? 'selected' : ''}>${esc(p.name)} · ${money(p.price)} ${UNIT[p.mode]}</option>`).join('')}</select>
-        <span class="hint">${D.plans.length ? 'Cách tính tiền cho học viên này. Học 1-1 hay học nhóm thì tuỳ buổi bạn xếp trên lịch.' : 'Chưa có gói nào, thêm trong Cài đặt › Gói học phí.'}</span></div>
-      <div class="f"><label for="h-f">Mức phí riêng (để trống nếu theo gói)</label><input id="h-f" name="custom_fee" class="money" inputmode="numeric" placeholder="VD: 280 000" value="${v.custom_fee ? grp(v.custom_fee) : ''}"></div>
+      <div class="f"><label for="h-g">Học phí</label><select id="h-g" name="plan_id"><option value="">Chưa chọn</option>${D.plans.map(p => `<option value="${p.id}" ${!cust && p.id === v.plan_id ? 'selected' : ''}>${esc(p.name)} · ${money(p.price)} ${UNIT[p.mode]}</option>`).join('')}<option value="__c" ${cust ? 'selected' : ''}>✎ Tự điền số tiền…</option></select>
+        <span class="hint">Chọn gói có sẵn, hoặc tự điền số tiền. Học 1-1 hay học nhóm thì tuỳ buổi bạn xếp trên lịch.</span></div>
+      <div data-cust>
+        <div class="f"><label for="h-f">Số tiền (đ)</label><input id="h-f" name="fee" class="money" inputmode="numeric" placeholder="VD: 280 000" value="${v.custom_fee ? grp(v.custom_fee) : ''}"></div>
+        <div class="f"><span class="lab">Tính theo</span><div class="seg segw" data-pick="cmode">${[['session', 'Mỗi buổi'], ['hour', 'Mỗi giờ'], ['month', 'Mỗi tháng']].map(([k, l]) => `<button type="button" class="${k === cMode ? 'on' : ''}" data-v="${k}">${l}</button>`).join('')}</div>
+          <span class="hint">Số tiền này được lưu thành một gói học phí để dùng lại cho học viên khác.</span></div>
+      </div>
       <div class="f"><label for="h-m">Ghi chú</label><textarea id="h-m" name="note" rows="2" placeholder="Trình độ, mục tiêu, tay thuận…">${esc(v.note || '')}</textarea></div>
       ${s ? `<label class="chk"><input type="checkbox" name="active" ${v.active ? 'checked' : ''}> Đang học</label>` : ''}
       <p class="err"></p><button class="btn pri w" type="submit">Lưu</button></form>`,
       async fd => {
-        const row = { name: fd.get('name').trim(), phone: fd.get('phone').trim(), plan_id: fd.get('plan_id') || null, custom_fee: parseMoney(fd.get('custom_fee')) || null, note: fd.get('note') || '', active: s ? !!fd.get('active') : true };
+        const row = { name: fd.get('name').trim(), phone: fd.get('phone').trim(), plan_id: fd.get('plan_id') || null, custom_fee: null, note: fd.get('note') || '', active: s ? !!fd.get('active') : true };
         if (!row.name) throw new Error('Nhập họ tên.');
+        if (row.plan_id === '__c') {
+          const price = parseMoney(fd.get('fee')), mode = $('#dr [data-pick="cmode"] .on').dataset.v;
+          if (!price) throw new Error('Nhập số tiền học phí.');
+          const same = S.data.plans.find(p => p.mode === mode && +p.price === price);
+          row.plan_id = same ? same.id : (await Store.insert('plans', { name: `${grp(price)} đ/${{ session: 'buổi', hour: 'giờ', month: 'tháng' }[mode]}`, mode, price, sessions: null })).id;
+        }
         if (s) await Store.update('students', s.id, row); else await Store.insert('students', row);
         await done(s ? 'Đã lưu' : 'Đã thêm học viên');
       });
+    const sync = () => { $('#dr [data-cust]').hidden = $('#h-g').value !== '__c'; };
+    $('#h-g').addEventListener('change', () => { sync(); if ($('#h-g').value === '__c') $('#h-f').focus(); }); sync();
+  }
+  /* Paid / not paid toggle for one student on one session. */
+  function payBtn(i, sid, back) {
+    const j = billOf(i, sid); if (!j) return '';
+    const pd = paidOf(j, sid), due = dueOf(j, sid), mo = j !== i ? `Tháng ${+i.date.slice(5, 7)} · ` : '';
+    return `<br><button type="button" class="paytg ${pd ? 'on' : ''}" data-act="paid" data-s="${j.s.id}" data-d="${j.date}" data-st="${sid}" data-back="${back}" data-rs="${i.s.id}" data-rd="${i.date}">${mo}${pd ? `✓ Đã đóng ${money(pd.amt)}` : `Chưa đóng · ${money(due)}`}</button>`;
   }
   const attChip = (i, sid) => { const a = attOf(i, sid); return a === 'present' ? '<span class="chip ok">Có mặt</span>' : a === 'absent' ? '<span class="chip debt">Vắng</span>' : '<span class="chip b">Chưa tới</span>'; };
   function studentDetail(id) {
@@ -472,7 +558,7 @@
     const recent = instances(add(today(), -60), add(today(), 14), { active: true }).filter(i => i.s.student_ids.includes(id)).reverse();
     const m = monthOf(id, ymOf(today()));
     const scheds = S.data.schedules.filter(x => x.student_ids.includes(id) && (x.end_type !== 'date' || !x.end_date || x.end_date >= today()) && (x.repeat !== 'none' || x.start_date >= today()));
-    const pays = S.data.transactions.filter(t => t.student_id === id && t.type === 'in').sort((a, b) => a.date < b.date ? 1 : -1);
+    const pays = allTx().filter(t => t.student_id === id && t.type === 'in').sort((a, b) => a.date < b.date ? 1 : -1);
     const fee = s.custom_fee || (plan && plan.price) || 0;
     open(`<h3>${esc(s.name)}</h3><div class="hint">${s.phone ? esc(s.phone) + ' · ' : ''}${plan ? esc(plan.name) : 'Chưa chọn gói'}${fee ? ' · ' + money(fee) : ''}${s.active ? '' : ' · Đã nghỉ'}</div>
       ${phoneLinks(s.phone)}
@@ -481,9 +567,9 @@
         <div class="card kpi"><div class="l">${bal < 0 ? 'Trả trước' : 'Còn nợ'}</div><div class="v ${debt ? 'dn' : 'up'}">${money(Math.abs(bal))}</div></div>
         ${pk ? `<div class="card kpi"><div class="l">Gói buổi</div><div class="v">${pk.none ? 'Chưa mua' : `còn ${pk.left}/${pk.total}`}</div></div>` : ''}</div>
       <div class="sec">Lịch đang học</div>${scheds.length ? scheds.map(x => `<div class="att"><span><b>${esc(titleOf(x))}</b><br><span class="hint">${esc(D8.repeatText(x))} · ${x.start_time}</span></span></div>`).join('') : '<p class="hint">Chưa có lịch.</p>'}
-      <div class="sec">Điểm danh</div>${recent.slice(0, 10).map(i => `<div class="att"><span>${vnShort(i.date)} · ${esc(i.title)}</span>${attChip(i, id)}</div>`).join('') || '<p class="hint">Chưa có buổi nào.</p>'}
-      <div class="sec">Đã đóng tiền</div>${pays.slice(0, 8).map(t => `<div class="att"><span>${vn(t.date)} · ${esc(t.method || '')}</span><b>${money(t.amount)}</b></div>`).join('') || '<p class="hint">Chưa có.</p>'}
-      <div class="sv" style="margin-top:16px"><button class="btn" data-act="editstudent" data-id="${id}">Sửa</button><button class="btn" data-act="pay" data-student="${id}">Ghi đóng tiền</button><button class="btn" data-act="fee" data-id="${id}">Chi tiết học phí</button>
+      <div class="sec">Điểm danh</div>${recent.slice(0, 12).map(i => `<div class="att"><span>${vnShort(i.date)} · ${esc(i.title)}${payBtn(i, id, 'student')}</span>${attChip(i, id)}</div>`).join('') || '<p class="hint">Chưa có buổi nào.</p>'}
+      <div class="sec">Đã đóng tiền</div>${pays.slice(0, 8).map(t => `<div class="att"><span>${vn(t.date)}${t.virtual ? ' · ' + esc(t.note) : t.method ? ' · ' + esc(t.method) : ''}</span><b>${money(t.amount)}</b></div>`).join('') || '<p class="hint">Chưa có.</p>'}
+      <div class="sv" style="margin-top:16px"><button class="btn" data-act="editstudent" data-id="${id}">Sửa</button><button class="btn" data-act="pay" data-student="${id}">Đóng nhiều buổi</button><button class="btn" data-act="fee" data-id="${id}">Chi tiết học phí</button>
         <button class="btn dangr" data-act="delstudent" data-id="${id}">Xoá</button></div>`);
   }
 
@@ -498,11 +584,11 @@
     return `<div class="kpis"><div class="card kpi big"><div class="l">Tổng học phí còn nợ</div><div class="v">${money(sum(debtors, r => r.bal))}</div><div class="s">${debtors.length} học viên còn nợ</div></div></div>
       <div class="cnav"><button class="ib2" data-act="hpm" data-n="-1" aria-label="Tháng trước">‹</button><b>${ymLabel(ym)}</b><button class="ib2" data-act="hpm" data-n="1" aria-label="Tháng sau">›</button></div>
       <div class="kpis"><div class="card kpi"><div class="l">Học phí phát sinh</div><div class="v">${money(fee)}</div><div class="s">${sum(rows, r => r.m.n)} lượt có mặt</div></div><div class="card kpi"><div class="l">Đã thu trong tháng</div><div class="v up">${money(paid)}</div></div></div>
-      <p class="hint" style="margin-top:-4px">Học phí tự cộng theo điểm danh: có mặt thì tính, vắng thì không. Gói N buổi thì ghi khoản thu khi học viên mua gói.</p>
+      <p class="hint" style="margin-top:-4px">Học phí tự cộng theo điểm danh: có mặt thì tính, vắng thì không. Khi học viên đóng tiền, bấm <b>Chưa đóng</b> ở từng buổi (trong lịch hoặc trang học viên) hoặc bấm <b>Đóng tiền</b> để đóng nhiều buổi một lần. Gói N buổi thì thêm khoản thu khi học viên mua gói.</p>
       ${lowPk.length ? `<div class="note"><b>Gói sắp hết buổi:</b> ${lowPk.map(([s, p]) => `${esc(s.name)} (${pkText(p)})`).join(', ')}</div>` : ''}
       <div class="sv" style="margin-bottom:12px"><div class="filt" style="flex:1;margin:0">${[['all', 'Tất cả'], ['debt', 'Còn nợ'], ['paid', 'Đã đủ']].map(([k, l]) => `<button class="${k === S.hpF ? 'on' : ''}" data-act="hpf" data-v="${k}">${l}</button>`).join('')}</div><button class="btn sm" data-act="charge">+ Khoản thu khác</button></div>
       ${list.length ? list.map(({ s, m, bal }) => `<div class="lc"><button class="m" style="border:0;background:none;text-align:left;padding:0;color:inherit" data-act="fee" data-id="${s.id}"><b>${esc(s.name)}</b><span class="hint">${m.n} buổi${m.abs ? `, vắng ${m.abs}` : ''} · ${money(m.fee)}${m.paid ? ` · đã đóng ${money(m.paid)}` : ''}</span><br>${bal > 0 ? '<span class="chip debt">Còn nợ</span>' : bal < 0 ? `<span class="chip ok">Trả trước ${money(-bal)}</span>` : '<span class="chip ok">Đã đủ</span>'}</button>
-          <span class="rt">${bal > 0 ? `<b class="dn">${money(bal)}</b><div class="sv" style="justify-content:flex-end;margin-top:4px"><button class="btn sm" data-act="remind" data-id="${s.id}">Nhắc</button><button class="btn sm pri" data-act="pay" data-student="${s.id}">Thu</button></div>` : `<button class="btn sm" data-act="pay" data-student="${s.id}">Thu</button>`}</span></div>`).join('')
+          <span class="rt">${bal > 0 ? `<b class="dn">${money(bal)}</b><div class="sv" style="justify-content:flex-end;margin-top:4px"><button class="btn sm" data-act="remind" data-id="${s.id}">Nhắc</button><button class="btn sm pri" data-act="pay" data-student="${s.id}">Đóng tiền</button></div>` : ''}</span></div>`).join('')
       : '<div class="empty">Chưa có học viên nào trong danh sách này.</div>'}`;
   };
   /* What a student owes for one month, session by session. */
@@ -512,10 +598,10 @@
     open(`<h3>${esc(s.name)}</h3><div class="hint">Học phí ${ymLabel(ym).toLowerCase()}</div>
       <div class="kpis" style="margin-top:12px"><div class="card kpi"><div class="l">Phát sinh tháng</div><div class="v">${money(m.fee)}</div></div><div class="card kpi"><div class="l">${bal < 0 ? 'Trả trước (tổng)' : 'Còn nợ (tổng)'}</div><div class="v ${bal > 0 ? 'dn' : 'up'}">${money(Math.abs(bal))}</div></div></div>
       <div class="sec">Các buổi (${m.n} có mặt${m.abs ? `, ${m.abs} vắng` : ''})</div>
-      ${m.ses.map(x => `<div class="att"><span>${vnShort(x.i.date)} · ${esc(x.i.title)}<br>${x.a === 'present' ? '<span class="chip ok">Có mặt</span>' : '<span class="chip debt">Vắng</span>'}${x.unit === 'package' ? ' <span class="hint">trừ vào gói</span>' : x.unit === 'month' && x.a === 'present' && !x.amount ? ' <span class="hint">đã tính theo tháng</span>' : ''}</span><b>${money(x.amount)}</b></div>`).join('') || '<p class="hint">Không có buổi nào đã diễn ra.</p>'}
+      ${m.ses.map(x => `<div class="att"><span>${vnShort(x.i.date)} · ${esc(x.i.title)}<br>${x.a === 'present' ? '<span class="chip ok">Có mặt</span>' : '<span class="chip debt">Vắng</span>'}${x.unit === 'package' ? ' <span class="hint">trừ vào gói</span>' : x.unit === 'month' && x.a === 'present' && !x.amount ? ' <span class="hint">đã tính theo tháng</span>' : ''}${payBtn(x.i, sid, 'fee')}</span><b>${money(x.amount)}</b></div>`).join('') || '<p class="hint">Không có buổi nào đã diễn ra.</p>'}
       ${m.ch.length ? `<div class="sec">Khoản thu khác</div>${m.ch.map(c => `<button class="att" style="width:100%;border:0;border-bottom:1px solid var(--line);background:none;color:inherit;text-align:left" data-act="charge" data-id="${c.id}"><span>${esc(c.title)}</span><b>${money(c.amount)}</b></button>`).join('')}` : ''}
-      ${m.pays.length ? `<div class="sec">Đã đóng trong tháng</div>${m.pays.map(t => `<div class="att"><span>${vn(t.date)} · ${esc(t.method || '')}</span><b class="up">${money(t.amount)}</b></div>`).join('')}` : ''}
-      <div class="sv" style="margin-top:16px"><button class="btn pri" data-act="pay" data-student="${sid}">Ghi đóng tiền</button>${bal > 0 ? `<button class="btn" data-act="remind" data-id="${sid}">Nhắc</button>` : ''}<button class="btn" data-act="charge" data-student="${sid}">+ Khoản thu khác</button></div>`);
+      ${m.pays.length ? `<div class="sec">Đã đóng trong tháng</div>${m.pays.map(t => `<div class="att"><span>${vn(t.date)}${t.virtual ? ' · ' + esc(t.note) : t.method ? ' · ' + esc(t.method) : ''}</span><b class="up">${money(t.amount)}</b></div>`).join('')}` : ''}
+      <div class="sv" style="margin-top:16px"><button class="btn pri" data-act="pay" data-student="${sid}">Đóng nhiều buổi</button>${bal > 0 ? `<button class="btn" data-act="remind" data-id="${sid}">Nhắc</button>` : ''}<button class="btn" data-act="charge" data-student="${sid}">+ Khoản thu khác</button></div>`);
   }
   function chargeForm(c, sid) {
     const D = S.data, v = c || { student_id: sid || '', title: '', amount: '', due_date: today(), kind: 'normal', sessions: '', period: '' };
@@ -546,27 +632,37 @@
     };
     k.addEventListener('change', fill); st.addEventListener('change', fill); fill();
   }
+  /* Mark several unpaid sessions (and other charges) as paid in one go. */
   function payForm(sid) {
-    const D = S.data, owe = id => studentDebt(id);
-    open(`<h3>Ghi nhận đóng học phí</h3><form autocomplete="off">
-      <div class="f"><label for="p-s">Học viên</label><select id="p-s" name="student_id" required><option value="">Chọn học viên</option>${D.students.map(s => `<option value="${s.id}" ${s.id === sid ? 'selected' : ''}>${esc(s.name)}${owe(s.id) ? ' · nợ ' + money(owe(s.id)) : ''}</option>`).join('')}</select></div>
-      <div class="row"><div class="f"><label for="p-a">Số tiền (đ)</label><input id="p-a" name="amount" class="money" inputmode="numeric" required value="${sid && owe(sid) ? grp(owe(sid)) : ''}"></div>
-        <div class="f"><label for="p-d">Ngày</label><input id="p-d" name="date" type="date" value="${today()}"></div></div>
-      <div class="f"><label for="p-m">Hình thức</label><select id="p-m" name="method"><option>Tiền mặt</option><option>Chuyển khoản</option></select></div>
-      <div class="f"><label for="p-n">Ghi chú</label><input id="p-n" name="note"></div>
-      <p class="err"></p><button class="btn pri w" type="submit">Lưu</button></form>`,
+    const D = S.data, owe = id => unpaidItems(id).length;
+    const list = id => { const it = unpaidItems(id); return it.length ? it.map((x, n) => `<label class="chk pi"><input type="checkbox" name="it" value="${n}" checked><span>${vnShort(x.date)} · ${esc(x.title)}${x.kind === 'c' ? ' <span class="hint">(khoản thu khác)</span>' : ''}</span><b>${money(x.amount)}</b></label>`).join('') : '<p class="hint">Học viên này không còn buổi nào chưa đóng.</p>'; };
+    open(`<h3>Đánh dấu đã đóng tiền</h3><form autocomplete="off">
+      <div class="f"><label for="p-s">Học viên</label><select id="p-s" name="student_id" required><option value="">Chọn học viên</option>${D.students.map(s => `<option value="${s.id}" ${s.id === sid ? 'selected' : ''}>${esc(s.name)}${owe(s.id) ? ` · ${owe(s.id)} khoản chưa đóng` : ''}</option>`).join('')}</select></div>
+      <div class="sec">Các buổi chưa đóng</div><div id="p-l">${sid ? list(sid) : ''}</div>
+      <p class="hint" id="p-t"></p>
+      <div class="row"><div class="f"><label for="p-d">Ngày đóng</label><input id="p-d" name="date" type="date" value="${today()}"></div>
+        <div class="f"><label for="p-m">Hình thức</label><select id="p-m" name="method"><option>Tiền mặt</option><option>Chuyển khoản</option></select></div></div>
+      <p class="err"></p><button class="btn pri w" type="submit">Đánh dấu đã đóng</button></form>`,
       async fd => {
-        const row = { type: 'in', category: 'Học phí', student_id: fd.get('student_id') || null, charge_id: null, amount: parseMoney(fd.get('amount')), date: fd.get('date') || today(), method: fd.get('method'), note: fd.get('note') || '' };
-        if (!row.student_id) throw new Error('Chọn học viên.');
-        if (!row.amount) throw new Error('Nhập số tiền.');
-        await Store.insert('transactions', row);
-        await done('Đã ghi nhận ' + money(row.amount));
+        const id = fd.get('student_id'); if (!id) throw new Error('Chọn học viên.');
+        const it = unpaidItems(id), pick = fd.getAll('it').map(n => it[+n]).filter(Boolean);
+        if (!pick.length) throw new Error('Chọn ít nhất một buổi.');
+        const opts = { date: fd.get('date') || today(), method: fd.get('method') };
+        for (const x of pick) {
+          if (x.kind === 's') await setPaid(x.i.s.id, x.i.date, id, true, opts);
+          else await Store.insert('transactions', { type: 'in', category: 'Học phí', student_id: id, charge_id: x.c.id, amount: x.amount, date: opts.date, method: opts.method, note: x.title });
+        }
+        await done(`Đã đóng ${pick.length} khoản · ${money(sum(pick, x => x.amount))}`);
       });
-    $('#p-s').addEventListener('change', e => { const d = owe(e.target.value); $('#p-a').value = d ? grp(d) : ''; });
+    const tot = () => { const id = $('#p-s').value, it = unpaidItems(id), pk = [...document.querySelectorAll('#dr [name=it]:checked')].map(c => it[+c.value]).filter(Boolean); $('#p-t').textContent = pk.length ? `Tổng: ${money(sum(pk, x => x.amount))} (${pk.length} khoản)` : ''; };
+    $('#p-s').addEventListener('change', e => { $('#p-l').innerHTML = e.target.value ? list(e.target.value) : ''; tot(); });
+    $('#p-l').addEventListener('change', tot); tot();
   }
   function remind(sid) {
     const s = S.ix.students.get(sid) || {}, left = studentDebt(sid), m = monthOf(sid, S.hpM);
-    const msg = `Chào ${first(s.name)}, học phí ${ymLabel(S.hpM).toLowerCase()} của em: ${m.n} buổi, ${money(m.fee)}. Tổng em còn cần đóng ${money(left)}. Em chuyển khoản hoặc gửi trực tiếp buổi tới nhé. Cảm ơn em!`;
+    const un = unpaidItems(sid).filter(x => x.kind === 's'), ds = un.map(x => vnShort(x.date));
+    const msg = un.length ? `Chào ${first(s.name)}, em còn ${un.length} buổi chưa đóng học phí (${ds.length > 8 ? ds.slice(0, 8).join(', ') + '…' : ds.join(', ')}). Tổng em cần đóng ${money(left)}. Em chuyển khoản hoặc gửi trực tiếp buổi tới nhé. Cảm ơn em!`
+      : `Chào ${first(s.name)}, học phí ${ymLabel(S.hpM).toLowerCase()} của em: ${m.n} buổi, ${money(m.fee)}. Tổng em còn cần đóng ${money(left)}. Em chuyển khoản hoặc gửi trực tiếp buổi tới nhé. Cảm ơn em!`;
     const phone = phoneDigits(s.phone);
     open(`<h3>Nhắc học phí</h3><p class="hint">Sửa tin nhắn nếu cần, bấm Copy rồi mở Zalo để dán và gửi.</p>
       <div class="f"><textarea id="rm" rows="5" aria-label="Tin nhắn">${esc(msg)}</textarea></div>
@@ -592,22 +688,23 @@
   }
   V.tc = () => {
     const D = S.data, [from, to] = rangeOf(S.tcR);
-    const list = D.transactions.filter(t => t.date >= from && t.date <= to).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : (a.created_at || '') < (b.created_at || '') ? 1 : -1);
+    const list = allTx().filter(t => t.date >= from && t.date <= to).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : (a.created_at || '') < (b.created_at || '') ? 1 : -1);
     const tin = sum(list.filter(t => t.type === 'in'), t => t.amount), tout = sum(list.filter(t => t.type === 'out'), t => t.amount);
     const days = [...new Set(list.map(t => t.date))];
-    const outCats = D.categories.filter(c => c.type === 'out').map(c => c.name);
+    const quick = D.categories.filter(c => !(c.type === 'in' && c.name === 'Học phí')).sort((a, b) => a.type === b.type ? 0 : a.type === 'out' ? -1 : 1);
     const label = t => t.student_id ? (S.ix.students.get(t.student_id) || {}).name : t.court_id ? (S.ix.courts.get(t.court_id) || {}).name : '';
     return `<div class="seg segw" style="margin-bottom:12px">${[['week', 'Tuần này'], ['month', 'Tháng này'], ['last', 'Tháng trước'], ['year', 'Năm nay']].map(([k, l]) => `<button class="${k === S.tcR ? 'on' : ''}" data-act="tcr" data-v="${k}">${l}</button>`).join('')}</div>
       <div class="kpis"><div class="card kpi big"><div class="l">Còn lại (${vnShort(from)} – ${vnShort(to)})</div><div class="v">${money(tin - tout)}</div></div>
         <div class="card kpi"><div class="l">Tiền vào</div><div class="v up">${money(tin)}</div></div><div class="card kpi"><div class="l">Tiền ra</div><div class="v dn">${money(tout)}</div></div></div>
       <div class="hint" style="margin-bottom:6px">Ghi nhanh</div>
-      <div class="filt">${outCats.map(c => `<button data-act="tx" data-type="out" data-cat="${esc(c)}">+ ${esc(c)}</button>`).join('')}<button data-act="tx" data-type="in" data-cat="">+ Khoản thu</button></div>
-      ${days.length ? days.map(d => `<div class="dl">${dayName(d)}, ${vn(d)}</div>` + list.filter(t => t.date === d).map(t => `<button class="lc" data-act="tx" data-id="${t.id}"><span class="ava" style="background:${t.type === 'in' ? 'var(--ok)' : 'var(--spend)'}">${t.type === 'in' ? '+' : '−'}</span><span class="m"><b>${esc(t.category)}</b><span class="hint">${esc([label(t), t.note, t.method].filter(Boolean).join(' · '))}</span></span><b class="rt ${t.type === 'in' ? 'up' : ''}">${t.type === 'in' ? '+' : '−'}${grp(t.amount)}</b></button>`).join('')).join('')
+      <div class="filt wrap">${quick.map(c => `<button class="${c.type === 'in' ? 'qin' : ''}" data-act="tx" data-type="${c.type}" data-cat="${esc(c.name)}">${c.type === 'in' ? '+ Thu: ' : '+ '}${esc(c.name)}</button>`).join('')}<button class="qadd" data-act="addquick">＋ Thêm nút</button></div>
+      <p class="hint" style="margin-top:-4px">Học phí tự vào đây khi bạn đánh dấu <b>Đã đóng</b> ở buổi học hoặc tab Học phí, nên không cần ghi tay.</p>
+      ${days.length ? days.map(d => `<div class="dl">${dayName(d)}, ${vn(d)}</div>` + list.filter(t => t.date === d).map(t => `<button class="lc" ${t.virtual ? `data-act="occ" data-s="${t.schedule_id}" data-d="${t.odate}"` : `data-act="tx" data-id="${t.id}"`}><span class="ava" style="background:${t.type === 'in' ? 'var(--ok)' : 'var(--spend)'}">${t.type === 'in' ? '+' : '−'}</span><span class="m"><b>${esc(t.category)}</b><span class="hint">${esc([label(t), t.note, t.method].filter(Boolean).join(' · '))}</span></span><b class="rt ${t.type === 'in' ? 'up' : ''}">${t.type === 'in' ? '+' : '−'}${grp(t.amount)}</b></button>`).join('')).join('')
       : '<div class="empty">Chưa có khoản thu chi nào trong khoảng này.</div>'}`;
   };
   function txForm(t, type, cat) {
     const D = S.data, v = t || { type: type || 'out', category: cat || '', amount: '', date: today(), court_id: '', student_id: '', method: 'Tiền mặt', note: '' };
-    const cats = ty => D.categories.filter(c => c.type === ty).map(c => c.name);
+    const cats = ty => D.categories.filter(c => c.type === ty && !(ty === 'in' && c.name === 'Học phí')).map(c => c.name);
     const catOpts = (ty, sel) => { const l = cats(ty); if (sel && !l.includes(sel)) l.push(sel); return l.map(c => `<option ${c === sel ? 'selected' : ''}>${esc(c)}</option>`).join(''); };
     open(`<h3>${t ? 'Sửa khoản' : 'Thêm khoản'} ${v.type === 'in' ? 'thu' : 'chi'}</h3><form autocomplete="off">
       <div class="f"><span class="lab">Loại</span><div class="seg segw" data-pick="type"><button type="button" class="${v.type === 'out' ? 'on' : ''}" data-v="out">Chi</button><button type="button" class="${v.type === 'in' ? 'on' : ''}" data-v="in">Thu</button></div></div>
@@ -615,14 +712,14 @@
       <div class="row"><div class="f"><label for="t-a">Số tiền (đ)</label><input id="t-a" name="amount" class="money" inputmode="numeric" required value="${v.amount ? grp(v.amount) : ''}" placeholder="0"></div>
         <div class="f"><label for="t-d">Ngày</label><input id="t-d" name="date" type="date" value="${v.date}"></div></div>
       <div class="f"><label for="t-s">Sân (tuỳ chọn)</label><select id="t-s" name="court_id"><option value="">Không</option>${D.courts.map(c => `<option value="${c.id}" ${c.id === v.court_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
-      <div class="f" data-in><label for="t-h">Học viên (tuỳ chọn)</label><select id="t-h" name="student_id"><option value="">Không</option>${D.students.map(s => `<option value="${s.id}" ${s.id === v.student_id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      ${v.student_id ? `<p class="hint" data-in>Khoản học phí của ${esc((S.ix.students.get(v.student_id) || {}).name || '')}.</p>` : '<span data-in></span>'}
       <div class="row"><div class="f"><label for="t-m">Hình thức</label><select id="t-m" name="method">${['Tiền mặt', 'Chuyển khoản'].map(m => `<option ${m === v.method ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
         <div class="f"><label for="t-n">Ghi chú</label><input id="t-n" name="note" value="${esc(v.note || '')}"></div></div>
       <p class="err"></p><button class="btn pri w" type="submit">Lưu</button></form>
       ${t ? `<button class="btn dangr w" style="margin-top:10px" data-act="deltx" data-id="${t.id}">Xoá khoản này</button>` : ''}`,
       async fd => {
         const ty = $('#dr [data-pick="type"] .on').dataset.v;
-        const row = { type: ty, category: fd.get('category') || 'Khác', amount: parseMoney(fd.get('amount')), date: fd.get('date') || today(), court_id: fd.get('court_id') || null, student_id: ty === 'in' ? (fd.get('student_id') || null) : null, method: fd.get('method'), note: fd.get('note') || '' };
+        const row = { type: ty, category: fd.get('category') || 'Khác', amount: parseMoney(fd.get('amount')), date: fd.get('date') || today(), court_id: fd.get('court_id') || null, student_id: ty === 'in' && t ? (t.student_id || null) : null, method: fd.get('method'), note: fd.get('note') || '' };
         if (!row.amount) throw new Error('Nhập số tiền.');
         if (t) await Store.update('transactions', t.id, row); else await Store.insert('transactions', row);
         await done('Đã lưu');
@@ -632,11 +729,28 @@
     sync();
   }
 
+  /* Add a quick-entry button (a category) right from Thu chi. */
+  function quickForm() {
+    open(`<h3>Thêm nút ghi nhanh</h3><form autocomplete="off">
+      <div class="f"><span class="lab">Loại</span><div class="seg segw" data-pick="type"><button type="button" class="on" data-v="out">Khoản chi</button><button type="button" data-v="in">Khoản thu</button></div></div>
+      <div class="f"><label for="q-n">Tên nút</label><input id="q-n" name="name" required placeholder="VD: Thay dây vợt"></div>
+      <p class="hint">Nút mới hiện ngay ở phần Ghi nhanh. Xoá nút trong Cài đặt › Danh mục thu chi.</p>
+      <p class="err"></p><button class="btn pri w" type="submit">Thêm</button></form>`,
+      async fd => {
+        const type = $('#dr [data-pick="type"] .on').dataset.v, name = fd.get('name').trim();
+        if (!name) throw new Error('Nhập tên.');
+        if (type === 'in' && name.toLowerCase() === 'học phí') throw new Error('Học phí được ghi tự động khi đánh dấu đã đóng.');
+        if (S.data.categories.some(c => c.type === type && c.name === name)) throw new Error('Đã có nút này.');
+        await Store.insert('categories', { type, name });
+        await done('Đã thêm nút ' + name);
+      });
+  }
+
   /* ---------------- reports ---------------- */
   const GLabel = { hour: 'giờ trong ngày', day: 'ngày', week: 'tuần', month: 'tháng', year: 'năm' };
   function report() {
     const D = S.data, [from, to] = rangeOf(S.bcR), g = S.bcG;
-    const tx = D.transactions.filter(t => t.date >= from && t.date <= to);
+    const tx = allTx().filter(t => t.date >= from && t.date <= to);
     const ins = instances(from, to > today() ? today() : to, { active: true });
     const key = d => g === 'day' ? d : g === 'week' ? monday(d) : g === 'month' ? ymOf(d) : d.slice(0, 4);
     const lab = k => g === 'day' ? vnShort(k) : g === 'week' ? vnShort(k) : g === 'month' ? `T${+k.slice(5)}/${k.slice(2, 4)}` : k;
@@ -661,7 +775,17 @@
     const debt = sum(D.students, s => studentDebt(s.id));
     const L = ledger(), accrued = sum([...L.values()], e => sum(e.sessions.filter(x => x.i.date >= from && x.i.date <= to), x => x.amount));
     stuRows.forEach(r => { const e = L.get(r.s.id); r.fee = e ? sum(e.sessions.filter(x => x.i.date >= from && x.i.date <= to), x => x.amount) : 0; });
-    return { from, to, g, tx, ins, buckets, tin, tout, hours, byCat, byStu, stuRows, debt, accrued };
+    const debtRows = debtList();
+    return { from, to, g, tx, ins, buckets, tin, tout, hours, byCat, byStu, stuRows, debt, accrued, debtRows };
+  }
+  /* Who owes what, and since which session, as of today. */
+  function debtList() {
+    const L = ledger();
+    return S.data.students.map(s => {
+      const bal = (L.get(s.id) || {}).balance || 0; if (bal <= 0) return null;
+      const items = unpaidItems(s.id), since = items.length ? items[0].date : null;
+      return { s, bal, items, since, days: since ? Math.round((new Date(today()) - new Date(since)) / 864e5) : 0 };
+    }).filter(Boolean).sort((a, b) => b.bal - a.bal);
   }
   V.bc = () => {
     const R = report(), profit = R.tin - R.tout;
@@ -682,6 +806,12 @@
         <div class="card kpi"><div class="l">Giờ đã dạy</div><div class="v">${Math.round(R.hours * 10) / 10}</div><div class="s">${R.ins.length} buổi</div></div>
         <div class="card kpi"><div class="l">Học phí phát sinh</div><div class="v">${money(R.accrued)}</div><div class="s">theo điểm danh</div></div>
         <div class="card kpi"><div class="l">Công nợ hiện tại</div><div class="v dn">${money(R.debt)}</div></div></div>
+      <div class="card" style="margin-bottom:12px"><b>Học viên còn nợ</b><span class="hint"> · tính đến hôm nay ${vnShort(today())}</span>
+        ${R.debtRows.length ? R.debtRows.map(r => `<details class="dbt"><summary><span><b>${esc(r.s.name)}</b><br><span class="hint">${r.items.filter(x => x.kind === 's').length} buổi chưa đóng${r.since ? ` · nợ từ ${vn(r.since)} (${r.days} ngày)` : ''}</span></span><b class="dn">${money(r.bal)}</b></summary>
+          ${r.items.map(x => `<div class="att"><span>${dayName(x.date)} ${vn(x.date)} · ${esc(x.title)}</span><b>${money(x.amount)}</b></div>`).join('') || '<p class="hint">Không có buổi cụ thể.</p>'}
+          ${r.items.length && sum(r.items, x => x.amount) !== r.bal ? `<p class="hint">Đã trừ ${money(sum(r.items, x => x.amount) - r.bal)} học viên đóng trước.</p>` : ''}
+          <div class="sv" style="margin-top:8px"><button class="btn sm" data-act="remind" data-id="${r.s.id}">Nhắc</button><button class="btn sm pri" data-act="pay" data-student="${r.s.id}">Đóng tiền</button></div></details>`).join('')
+        : '<p class="hint">Không ai còn nợ. 🎉</p>'}</div>
       <div class="card" style="margin-bottom:12px"><b>${R.g === 'hour' ? 'Số giờ dạy theo khung giờ' : `Thu và chi theo ${GLabel[R.g]}`}</b><div class="chartbox"><canvas id="ch" role="img" aria-label="Biểu đồ"></canvas></div></div>
       <div class="card" style="margin-bottom:12px"><b>Chi phí theo danh mục</b>${outCats.length ? outCats.map(([n, v]) => `<div class="hb"><span>${esc(n)}</span><span class="tr"><i style="width:${v / mx * 100}%;background:var(--spend)"></i></span><b>${mil(v)}</b></div>`).join('') : '<p class="hint">Chưa có khoản chi.</p>'}</div>
       <div class="card" style="margin-bottom:12px"><b>Học phí đã thu theo học viên</b>${topStu.length ? topStu.map(([n, v]) => `<div class="hb"><span>${esc(n.split(' ').slice(-2).join(' '))}</span><span class="tr"><i style="width:${v / mxs * 100}%"></i></span><b>${mil(v)}</b></div>`).join('') : '<p class="hint">Chưa có khoản học phí gắn với học viên.</p>'}</div>
@@ -750,9 +880,14 @@
 
     // 5. Công nợ
     const ws5 = wb.addWorksheet('Công nợ học viên');
-    head(ws5, [['Học viên', 's', 22], ['Số buổi có mặt', 'n', 14], ['Học phí theo buổi', 'a', 18, MONEY], ['Khoản thu khác', 'c', 16, MONEY], ['Đã đóng', 'p', 16, MONEY], ['Còn nợ', 'l', 16, MONEY], ['Trạng thái', 'st', 14]]);
-    D.students.forEach(st => { const e = ledger().get(st.id); if (!e || (!e.accrued && !e.paid)) return; const a = sum(e.sessions, x => x.amount), c = sum(e.charges, x => x.amount); ws5.addRow({ s: st.name, n: e.sessions.filter(x => x.a === 'present').length, a, c, p: e.paid, l: Math.max(0, e.balance), st: e.balance > 0 ? 'Còn nợ' : e.balance < 0 ? 'Trả trước' : 'Đã đủ' }); });
-    total(ws5, 'Tổng', ['n', 'a', 'c', 'p', 'l']);
+    head(ws5, [['Học viên', 's', 22], ['Số buổi có mặt', 'n', 14], ['Học phí theo buổi', 'a', 18, MONEY], ['Khoản thu khác', 'c', 16, MONEY], ['Đã đóng', 'p', 16, MONEY], ['Còn nợ', 'l', 16, MONEY], ['Số buổi chưa đóng', 'u', 16], ['Nợ từ ngày', 'f', 13], ['Số ngày nợ', 'dd', 11], ['Trạng thái', 'st', 14]]);
+    const dmap = new Map(R.debtRows.map(r => [r.s.id, r]));
+    D.students.forEach(st => { const e = ledger().get(st.id); if (!e || (!e.accrued && !e.paid)) return; const a = sum(e.sessions, x => x.amount), c = sum(e.charges, x => x.amount), dr = dmap.get(st.id); ws5.addRow({ s: st.name, n: e.sessions.filter(x => x.a === 'present').length, a, c, p: e.paid, l: Math.max(0, e.balance), u: dr ? dr.items.filter(x => x.kind === 's').length : 0, f: dr && dr.since ? vn(dr.since) : '', dd: dr ? dr.days : '', st: e.balance > 0 ? 'Còn nợ' : e.balance < 0 ? 'Trả trước' : 'Đã đủ' }); });
+    total(ws5, 'Tổng', ['n', 'a', 'c', 'p', 'l', 'u']);
+    const ws7 = wb.addWorksheet('Nợ chi tiết theo buổi');
+    head(ws7, [['Học viên', 's', 22], ['Ngày', 'd', 12], ['Thứ', 'w', 9], ['Buổi / khoản', 't', 28], ['Số tiền', 'a', 16, MONEY], ['Số ngày nợ', 'n', 11]]);
+    R.debtRows.forEach(r => r.items.forEach(x => ws7.addRow({ s: r.s.name, d: vn(x.date), w: dayName(x.date), t: x.title, a: x.amount, n: Math.round((new Date(today()) - new Date(x.date)) / 864e5) })));
+    total(ws7, 'Tổng', ['a']);
 
     // 6. Học viên
     const ws6 = wb.addWorksheet('Học viên');
@@ -884,12 +1019,17 @@
     if (d.bad) { render(); toast('Không dời được: trùng giờ với ' + d.clash[0].title); return; }
     const time = fmtH(d.start);
     try {
-      if (s.repeat === 'none') await Store.update('schedules', s.id, { start_date: d.date, start_time: time });
-      else if (d.date === i.date) await Store.saveOcc({ schedule_id: s.id, date: i.date, time });
+      // attendance and "paid" marks travel with the session
+      const att = i.o && i.o.attendance && Object.keys(i.o.attendance).length ? i.o.attendance : null;
+      if (s.repeat === 'none') {
+        await Store.update('schedules', s.id, { start_date: d.date, start_time: time });
+        if (att && d.date !== i.date) { await Store.saveOcc({ schedule_id: s.id, date: d.date, attendance: att, note: i.o.note || '' }); await Store.saveOcc({ schedule_id: s.id, date: i.date, attendance: {} }); }
+      } else if (d.date === i.date) await Store.saveOcc({ schedule_id: s.id, date: i.date, time });
       else {
-        await Store.saveOcc({ schedule_id: s.id, date: i.date, status: 'deleted' });
+        await Store.saveOcc({ schedule_id: s.id, date: i.date, status: 'deleted', attendance: {} });
         const { id, created_at, ...copy } = s;
-        await Store.insert('schedules', { ...copy, start_date: d.date, start_time: time, court_id: (i.court && i.court.id) || s.court_id, repeat: 'none', weekdays: [], end_type: 'never', end_date: null, end_count: null });
+        const ns = await Store.insert('schedules', { ...copy, start_date: d.date, start_time: time, court_id: (i.court && i.court.id) || s.court_id, repeat: 'none', weekdays: [], end_type: 'never', end_date: null, end_count: null });
+        if (att) await Store.saveOcc({ schedule_id: ns.id, date: d.date, attendance: att, note: i.o.note || '' });
       }
       await reload(); render();
       toast(`Đã dời sang ${dayName(d.date)} ${vnShort(d.date)}, ${time}${s.repeat === 'none' ? '' : ' (chỉ buổi này)'}`);
@@ -957,6 +1097,15 @@
     charge: el => el.dataset.id ? chargeForm(S.ix.charges.get(el.dataset.id)) : chargeForm(null, el.dataset.student),
     delcharge: el => confirmDel('Xoá khoản thu này?', 'Các lần đóng tiền đã ghi vẫn giữ trong Thu chi.', async () => { await Store.remove('charges', el.dataset.id); await done('Đã xoá'); }),
     pay: el => payForm(el.dataset.student),
+    paid: async el => {
+      const { s: sid, d, st, back } = el.dataset, i = instances(d, d).find(x => x.s.id === sid), on = !(i && paidOf(i, st));
+      el.disabled = true;
+      try { await setPaid(sid, d, st, on); } catch (x) { el.disabled = false; toast(x.message || String(x)); return; }
+      await reload(); render();
+      if (back === 'occ') occDetail(el.dataset.rs || sid, el.dataset.rd || d); else if (back === 'fee') feeDetail(st, ymOf(d)); else if (back === 'student') studentDetail(st);
+      toast(on ? 'Đã đánh dấu đã đóng' : 'Đã chuyển về chưa đóng');
+    },
+    addquick: () => quickForm(),
     remind: el => remind(el.dataset.id),
     copy: async () => { try { await navigator.clipboard.writeText($('#rm').value); toast('Đã copy, dán vào Zalo để gửi'); } catch { $('#rm').select(); toast('Hãy bấm giữ để copy'); } },
     copylink: async () => { try { await navigator.clipboard.writeText($('#lk').value); toast('Đã copy link'); } catch { $('#lk').select(); toast('Hãy bấm giữ để copy'); } },
