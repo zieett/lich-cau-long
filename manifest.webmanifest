@@ -1,0 +1,9 @@
+{
+  "name": "Lịch dạy cầu lông",
+  "short_name": "Lịch cầu lông",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f7f4f3",
+  "theme_color": "#b3121b",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
